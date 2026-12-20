@@ -1,0 +1,12 @@
+[Unit]
+Description=Lower music while a program records from a microphone
+After=pipewire-pulse.service
+Wants=pipewire-pulse.service
+
+[Service]
+ExecStart=%h/.local/bin/mic-ducker
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

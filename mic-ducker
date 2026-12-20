@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Lower the music while a program records from a microphone.
+
+Watches PipeWire through `pactl subscribe`. While at least one capture stream
+reads from a real input device, the volume fades to the duck level of its
+previous value. When the last capture stream ends, it fades back.
+
+Modes (key "mode" in the config file):
+  master  the volume of the default output device is ducked (default)
+  apps    every playback stream except those of the recording programs is ducked
+
+Changing a ducked volume by hand sets a new duck level: the ratio of the new
+volume to the previous volume. It is saved to the config file and used in both
+modes from then on. The level is limited to MAX_LEVEL.
+"""
+
+import argparse
+import json
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+MODE = "master"  # default mode: "master" or "apps"
+DUCK_LEVEL = 0.20  # default fraction of each stream's previous volume while ducked
+MAX_LEVEL = 0.95  # upper limit for the duck level, ducked streams stay at least 5 % quieter
+FADE_OUT_SECONDS = 0.3  # time to fade from full volume down to the duck level
+FADE_IN_SECONDS = 1.0  # time to fade from the duck level back to full volume
+TICK_SECONDS = 0.025  # fade step interval
+# Volumes are faded linearly on the pactl volume scale, which is the cubic scale of the
+# KDE volume slider (pactl percent = slider percent), so the fade follows perceived loudness.
+MANUAL_TOLERANCE = 0.01  # volume deviation (fraction of previous volume) counted as a manual change
+CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "mic-ducker" / "config.json"
+
+MODES = ("master", "apps")
+TEST_SINK_FILE = os.environ.get("MIC_DUCKER_TEST_SINK_FILE")  # tests only, see default_sink()
+EVENT = re.compile(r"Event '(\w+)' on ([\w-]+) #(\d+)")
+
+
+def log(message):
+    print(message, flush=True)
+
+
+def pactl_json(kind):
+    out = subprocess.run(
+        ["pactl", "-f", "json", "list", kind], capture_output=True, text=True, check=True
+    ).stdout
+    return json.loads(out or "[]")
+
+
+def channel_values(obj):
+    return [ch["value"] for ch in obj["volume"].values()]
+
+
+def default_sink():
+    """Name of the default output device.
+
+    Tests can name another device in the file MIC_DUCKER_TEST_SINK_FILE, so the
+    real default device stays unchanged. In apps mode only streams on that device
+    are ducked then.
+    """
+    if TEST_SINK_FILE:
+        return Path(TEST_SINK_FILE).read_text().strip()
+    return subprocess.run(
+        ["pactl", "get-default-sink"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+def app_key(properties):
+    """Identify the program a stream belongs to."""
+    return properties.get("application.process.binary") or properties.get("application.name")
+
+
+def is_level_meter(properties):
+    """Peak-detect streams (KDE volume applet, pavucontrol) are not recordings."""
+    return properties.get("stream.monitor") == "true"
+
+
+def recording_apps():
+    """Return the app keys of capture streams that read from a real input device."""
+    inputs = {
+        s["index"]
+        for s in pactl_json("sources")
+        if s["properties"].get("media.class", "").startswith("Audio/Source")
+    }
+    apps = set()
+    for stream in pactl_json("source-outputs"):
+        props = stream["properties"]
+        if stream["source"] not in inputs or stream.get("corked") or is_level_meter(props):
+            continue
+        apps.add(app_key(props) or f"source-output #{stream['index']}")
+    return apps
+
+
+def limit(level):
+    return min(MAX_LEVEL, max(0.0, level))
+
+
+def load_config():
+    try:
+        config = json.loads(CONFIG_FILE.read_text())
+    except FileNotFoundError:
+        config = {}
+    mode = config.get("mode", MODE)
+    if mode not in MODES:
+        sys.exit(f"invalid mode in {CONFIG_FILE}: {mode!r}, expected one of: {', '.join(MODES)}")
+    return mode, float(config.get("level", DUCK_LEVEL))
+
+
+def save_config(mode, level):
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(json.dumps({"mode": mode, "level": round(level, 4)}) + "\n")
+
+
+class Ducker:
+    def __init__(self, mode, level, fade_out, fade_in):
+        self.mode = mode
+        self.kind = "sink" if mode == "master" else "sink-input"  # pactl object type to duck
+        self.level = limit(level)
+        self.fade_out = fade_out
+        self.fade_in = fade_in
+        self.active = False
+        # sink or sink-input index -> {"app", "original", "applied", "factor", "target", "speed"}
+        self.streams = {}
+        # apps mode: app key -> state of its stream that ended while ducked. WirePlumber
+        # restores the ducked volume for the next stream of that program.
+        self.ended = {}
+
+    def duck_candidates(self, apps):
+        """Return the present objects (index -> object) and the indexes to duck."""
+        objects = {o["index"]: o for o in pactl_json(self.kind + "s")}
+        if self.mode == "master":
+            name = default_sink()
+            return objects, {i for i, o in objects.items() if o["name"] == name}
+        if TEST_SINK_FILE:
+            sink = default_sink()
+            on_sink = {s["index"] for s in pactl_json("sinks") if s["name"] == sink}
+            objects = {i: o for i, o in objects.items() if o["sink"] in on_sink}
+        return objects, {i for i, o in objects.items() if app_key(o["properties"]) not in apps}
+
+    def refresh(self):
+        apps = recording_apps()
+        if bool(apps) != self.active:
+            self.active = bool(apps)
+            log(f"recording {'started' if self.active else 'stopped'}: {', '.join(sorted(apps)) or '-'}")
+        objects, ducked = self.duck_candidates(apps)
+        for index in list(self.streams):
+            if index not in objects:
+                state = self.streams.pop(index)
+                if self.kind == "sink-input" and state["factor"] < 1.0:
+                    self.ended[state["app"]] = state
+        for index, obj in objects.items():
+            target = self.level if self.active and index in ducked else 1.0
+            state = self.streams.get(index) or self.new_state(obj, target)
+            if state is None:
+                continue
+            self.streams[index] = state
+            self.set_target(state, target)
+
+    def new_state(self, obj, target):
+        """Start tracking an object, or return None if it needs no change."""
+        app = app_key(obj["properties"]) if self.kind == "sink-input" else None
+        current = channel_values(obj)
+        ended = self.ended.get(app)
+        if ended and self.same_volume(current, ended["applied"], ended["original"]):
+            # restored by WirePlumber at the ducked volume: start from the previous volume
+            del self.ended[app]
+            factor = max(current) / (max(ended["original"]) or 1)
+            return {"app": app, "original": ended["original"], "applied": current, "factor": factor}
+        if target == 1.0:
+            return None
+        return {"app": app, "original": current, "applied": current, "factor": 1.0}
+
+    @staticmethod
+    def same_volume(current, applied, original):
+        reference = max(original) or 1
+        return len(current) == len(applied) and all(
+            abs(c - a) <= MANUAL_TOLERANCE * reference for c, a in zip(current, applied)
+        )
+
+    def set_target(self, state, target):
+        """Start a fade so that each stream reaches its target in the configured fade time."""
+        if state.get("target") == target:
+            return
+        state["target"] = target
+        seconds = self.fade_out if target < state["factor"] else self.fade_in
+        state["speed"] = abs(target - state["factor"]) / seconds
+
+    def check_manual_change(self, index):
+        """Take a hand-made volume change of a settled, ducked object as the new duck level."""
+        state = self.streams.get(index)
+        if state is None or state["target"] == 1.0 or state["factor"] != state["target"]:
+            return
+        obj = next((o for o in pactl_json(self.kind + "s") if o["index"] == index), None)
+        if obj is None:
+            return
+        current = channel_values(obj)
+        if self.same_volume(current, state["applied"], state["original"]):
+            return
+        wanted = max(current) / (max(state["original"]) or 1)
+        level = limit(wanted)
+        log(f"duck level changed: {self.level:.0%} -> {level:.0%}")
+        self.level = level
+        save_config(self.mode, level)
+        state["factor"] = state["target"] = level
+        state["applied"] = current
+        if level != wanted:
+            self.apply(index, state)
+        for other in self.streams.values():
+            if other["target"] != 1.0:
+                self.set_target(other, level)
+
+    def animating(self):
+        return any(s["factor"] != s["target"] for s in self.streams.values())
+
+    def step(self, elapsed):
+        for index, state in list(self.streams.items()):
+            factor, target = state["factor"], state["target"]
+            if factor == target:
+                continue
+            if target < factor:
+                factor = max(target, factor - elapsed * state["speed"])
+            else:
+                factor = min(target, factor + elapsed * state["speed"])
+            state["factor"] = factor
+            self.apply(index, state)
+            if factor == 1.0 and target == 1.0:
+                del self.streams[index]
+
+    def apply(self, index, state):
+        state["applied"] = [round(v * state["factor"]) for v in state["original"]]
+        subprocess.run(
+            ["pactl", f"set-{self.kind}-volume", str(index), *map(str, state["applied"])],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def restore_all(self):
+        for index, state in self.streams.items():
+            state["factor"] = 1.0
+            self.apply(index, state)
+        self.streams.clear()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--level", type=float, help=f"duck level for this run, default from {CONFIG_FILE} or {DUCK_LEVEL}")
+    parser.add_argument("--fade-out", type=float, default=FADE_OUT_SECONDS, help="fade down time in seconds")
+    parser.add_argument("--fade-in", type=float, default=FADE_IN_SECONDS, help="fade up time in seconds")
+    args = parser.parse_args()
+
+    mode, level = load_config()
+    if args.level is not None:
+        level = args.level
+    ducker = Ducker(mode, level, args.fade_out, args.fade_in)
+    log(f"mode: {ducker.mode}, duck level: {ducker.level:.0%}")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    subscribe = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE)
+    buffer = b""
+    try:
+        ducker.refresh()
+        last = time.monotonic()
+        while True:
+            animating = ducker.animating()
+            timeout = TICK_SECONDS if animating else None
+            ready, _, _ = select.select([subscribe.stdout], [], [], timeout)
+            if ready:
+                chunk = os.read(subscribe.stdout.fileno(), 65536)
+                if not chunk:
+                    log("pactl subscribe ended")
+                    return 1
+                buffer += chunk
+                *lines, buffer = buffer.split(b"\n")
+                events = [m.groups() for m in map(EVENT.match, (l.decode() for l in lines)) if m]
+                # recordings, new or removed outputs, and default device changes ("server")
+                if any(
+                    f in ("source-output", "server") or (f in ("sink", "sink-input") and e != "change")
+                    for e, f, _ in events
+                ):
+                    ducker.refresh()
+                for index in {int(i) for e, f, i in events if f == ducker.kind and e == "change"}:
+                    ducker.check_manual_change(index)
+            now = time.monotonic()
+            if animating:  # idle time before a wake-up must not count as fade progress
+                ducker.step(now - last)
+            last = now
+    finally:
+        ducker.restore_all()
+        subscribe.terminate()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
