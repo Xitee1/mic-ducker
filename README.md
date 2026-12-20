@@ -40,15 +40,30 @@ count as a change by hand. After the recording, the volume returns to its previo
 
 ## Requirements
 
-- PipeWire with `pipewire-pulse` (or PulseAudio) and `pactl` 16 or newer (JSON output)
+- PipeWire only, PulseAudio is not supported:
+  - `pw-dump` (package `pipewire`) watches streams and devices
+  - `pipewire-pulse` and `pactl` 16 or newer (package `libpulse`) read and set the volumes
 - Python 3.9 or newer, standard library only
 - systemd user session for automatic start
 
 ## Install
 
+### From the AUR
+
+```sh
+paru -S mic-ducker-git
+systemctl --user enable --now mic-ducker
+```
+
+### By hand
+
+The service starts `/usr/bin/mic-ducker`. For an install in your home directory, point it to
+`~/.local/bin/mic-ducker` while copying it:
+
 ```sh
 install -Dm755 mic-ducker ~/.local/bin/mic-ducker
-install -Dm644 mic-ducker.service ~/.config/systemd/user/mic-ducker.service
+mkdir -p ~/.config/systemd/user
+sed 's|^ExecStart=/usr/bin/|ExecStart=%h/.local/bin/|' mic-ducker.service > ~/.config/systemd/user/mic-ducker.service
 systemctl --user daemon-reload
 systemctl --user enable --now mic-ducker.service
 ```
@@ -56,6 +71,16 @@ systemctl --user enable --now mic-ducker.service
 Log: `journalctl --user -u mic-ducker`
 
 ## Uninstall
+
+### From the AUR
+
+```sh
+systemctl --user disable --now mic-ducker
+paru -R mic-ducker-git
+rm -r ~/.config/mic-ducker
+```
+
+### By hand
 
 ```sh
 systemctl --user disable --now mic-ducker.service
@@ -85,3 +110,7 @@ Options override them for one run: `--level`, `--fade-out`, `--fade-in`.
 For tests, `MIC_DUCKER_TEST_SINK_FILE` names a file that contains an output device name. That
 device is used instead of the default device, and in `apps` mode only streams on that device
 are ducked. The real default device stays unchanged.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).

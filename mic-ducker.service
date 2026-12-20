@@ -4,7 +4,7 @@ After=pipewire-pulse.service
 Wants=pipewire-pulse.service
 
 [Service]
-ExecStart=%h/.local/bin/mic-ducker
+ExecStart=/usr/bin/mic-ducker
 Restart=on-failure
 RestartSec=2
 
