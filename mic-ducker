@@ -6,13 +6,15 @@ at least one capture stream reads from a real input device, the volume fades to
 the duck level of its previous value. When the last capture stream ends, it
 fades back.
 
-Modes (key "mode" in the config file):
-  master  the volume of the default output device is ducked (default)
-  apps    every playback stream except those of the recording programs is ducked
+Settings are read from CONFIG_FILE (TOML, never written by mic-ducker):
+  mode      "master": the volume of the default output device is ducked (default)
+            "apps": every playback stream except those of the recording programs is ducked
+  fade_out  fade down time in seconds
+  fade_in   fade up time in seconds
 
 Changing a ducked volume by hand sets a new duck level: the ratio of the new
-volume to the previous volume. It is saved to the config file and used in both
-modes from then on. The level is limited to MAX_LEVEL.
+volume to the previous volume. It is saved to STATE_FILE (key "duck_level")
+and used in both modes from then on. The level is limited to MAX_LEVEL.
 
 Volumes are read and set with `pactl` (JSON output) through pipewire-pulse.
 """
@@ -27,6 +29,7 @@ import signal
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 
 MODE = "master"  # default mode: "master" or "apps"
@@ -38,7 +41,8 @@ TICK_SECONDS = 0.025  # fade step interval
 # Volumes are faded linearly on the pactl volume scale, which is the cubic scale of the
 # KDE volume slider (pactl percent = slider percent), so the fade follows perceived loudness.
 MANUAL_TOLERANCE = 0.01  # volume deviation (fraction of previous volume) counted as a manual change
-CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "mic-ducker" / "config.json"
+CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "mic-ducker" / "config.toml"
+STATE_FILE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "mic-ducker" / "state.json"
 
 MODES = ("master", "apps")
 TEST_SINK_FILE = os.environ.get("MIC_DUCKER_TEST_SINK_FILE")  # tests only, see Graph.default_sink()
@@ -151,20 +155,41 @@ def limit(level):
     return min(MAX_LEVEL, max(0.0, level))
 
 
+def valid_seconds(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
+
 def load_config():
+    """Return mode, fade out and fade in seconds from CONFIG_FILE."""
     try:
-        config = json.loads(CONFIG_FILE.read_text())
+        with CONFIG_FILE.open("rb") as file:
+            config = tomllib.load(file)
     except FileNotFoundError:
         config = {}
+    except tomllib.TOMLDecodeError as error:
+        sys.exit(f"invalid TOML in {CONFIG_FILE}: {error}")
     mode = config.get("mode", MODE)
     if mode not in MODES:
-        sys.exit(f"invalid mode in {CONFIG_FILE}: {mode!r}, expected one of: {', '.join(MODES)}")
-    return mode, float(config.get("level", DUCK_LEVEL))
+        sys.exit(f"invalid value in {CONFIG_FILE}: mode = {mode!r}, expected one of: {', '.join(MODES)}")
+    fades = []
+    for key, default in (("fade_out", FADE_OUT_SECONDS), ("fade_in", FADE_IN_SECONDS)):
+        value = config.get(key, default)
+        if not valid_seconds(value):
+            sys.exit(f"invalid value in {CONFIG_FILE}: {key} = {value!r}, expected a finite number of seconds greater than 0")
+        fades.append(float(value))
+    return mode, *fades
 
 
-def save_config(mode, level):
-    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_FILE.write_text(json.dumps({"mode": mode, "level": round(level, 4)}) + "\n")
+def load_level():
+    try:
+        return float(json.loads(STATE_FILE.read_text()).get("duck_level", DUCK_LEVEL))
+    except FileNotFoundError:
+        return DUCK_LEVEL
+
+
+def save_level(level):
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps({"duck_level": round(level, 4)}) + "\n")
 
 
 class Ducker:
@@ -270,7 +295,7 @@ class Ducker:
         level = limit(wanted)
         log(f"duck level changed: {self.level:.0%} -> {level:.0%}")
         self.level = level
-        save_config(self.mode, level)
+        save_level(level)
         state["factor"] = state["target"] = level
         state["applied"] = current
         if level != wanted:
@@ -314,7 +339,7 @@ class Ducker:
 
 def seconds(text):
     value = float(text)
-    if not math.isfinite(value) or value <= 0:
+    if not valid_seconds(value):
         raise argparse.ArgumentTypeError(f"expected a finite number of seconds greater than 0, got {text!r}")
     return value
 
@@ -331,16 +356,19 @@ def changed_nodes(updated):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--level", type=float, help=f"duck level for this run, default from {CONFIG_FILE} or {DUCK_LEVEL}")
-    parser.add_argument("--fade-out", type=seconds, default=FADE_OUT_SECONDS, help="fade down time in seconds")
-    parser.add_argument("--fade-in", type=seconds, default=FADE_IN_SECONDS, help="fade up time in seconds")
+    parser.add_argument("--duck-level", type=float, help=f"duck level for this run, default from {STATE_FILE} or {DUCK_LEVEL}")
+    parser.add_argument("--fade-out", type=seconds, help=f"fade down time in seconds, default from {CONFIG_FILE}")
+    parser.add_argument("--fade-in", type=seconds, help=f"fade up time in seconds, default from {CONFIG_FILE}")
     args = parser.parse_args()
 
-    mode, level = load_config()
-    if args.level is not None:
-        level = args.level
-    ducker = Ducker(mode, level, args.fade_out, args.fade_in)
-    log(f"mode: {ducker.mode}, duck level: {ducker.level:.0%}")
+    mode, fade_out, fade_in = load_config()
+    level = load_level() if args.duck_level is None else args.duck_level
+    if args.fade_out is not None:
+        fade_out = args.fade_out
+    if args.fade_in is not None:
+        fade_in = args.fade_in
+    ducker = Ducker(mode, level, fade_out, fade_in)
+    log(f"mode: {ducker.mode}, duck level: {ducker.level:.0%}, fade out: {fade_out:g} s, fade in: {fade_in:g} s")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     monitor = subprocess.Popen(["pw-dump", "--monitor", "--no-colors"], stdout=subprocess.PIPE)
     graph = Graph()
